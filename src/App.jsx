@@ -186,7 +186,14 @@ function ReportView({ clients, meetings, tasks, onToast }) {
   const [showAddReport, setShowAddReport] = useState(false)
   const [newReportText, setNewReportText] = useState('')
   const [savingReport, setSavingReport] = useState(false)
+  const [agenda, setAgenda] = useState([])
   const week = getWeekRange()
+
+  // Próximas reuniões por cliente (bmo_agenda, alimentada pelo Google Agenda)
+  useEffect(() => {
+    supabase.from('bmo_agenda').select('*').gte('inicio', new Date().toISOString()).order('inicio')
+      .then(({ data }) => { if (data) setAgenda(data) })
+  }, [])
 
   const loadLastReport = async (clientKey) => {
     setLoadingLastReport(true)
@@ -218,48 +225,53 @@ function ReportView({ clients, meetings, tasks, onToast }) {
     onToast('Report de referência salvo ✓')
   }
 
-  // Clientes que têm tarefas
-  const clientsWithTasks = clients.filter(c => {
-    return meetings.some(m => {
-      const clientMatch = sameClient(m.team, c.key) || (m.has_cliente && tasks.some(t => t.meeting_id === m.id && sameClient(t.cliente, c.key)))
-      return clientMatch && tasks.some(t => t.meeting_id === m.id && t.status !== 'bloqueado')
-    })
-  })
+  // ── Premissas do report (POP Tarefas / E11-T03) ──
+  // • Escopo: só reuniões vinculadas ao cadastro (atas da BMO Intelligence); legado fica fora
+  // • Realizadas: concluídas nos últimos 7 dias pela DATA DE CONCLUSÃO (concluido_em)
+  // • Em andamento: em andamento + pendentes de responsabilidade BMO
+  // • Alinhamentos importantes: pendências do cliente + próxima reunião na agenda
+  // • Bloqueadas: nunca aparecem
+  const BMO_RESP = /\b(felipe|juliano|darlan|gabriel|bmo|analista)\b/i
+  const AMBIGUO = /a confirmar|^equipe\b|executor/i
+  const isClientResp = (resp) => !!resp && !BMO_RESP.test(resp) && !AMBIGUO.test(resp)
+
+  const clientMeetings = (clientKey) => meetings.filter(m => m.cliente_id && sameClient(meetingClient(m), clientKey))
 
   const getClientTasks = (clientKey) => {
-    const result = { concluidas: [], andamento: [], pendentes: [] }
+    const result = { concluidas: [], andamento: [], pendentes: [], cliente: [], proxima: null }
     const sevenDaysAgo = new Date()
     sevenDaysAgo.setDate(sevenDaysAgo.getDate() - 7)
     sevenDaysAgo.setHours(0, 0, 0, 0)
-
-    // Parseia "DD/MM/YYYY" da date_label da reunião
-    const parseMeetingDate = (dateLabel) => {
-      const match = dateLabel.match(/(\d{2})\/(\d{2})\/(\d{4})/)
-      if (!match) return null
-      return new Date(`${match[3]}-${match[2]}-${match[1]}T00:00:00`)
-    }
-
-    meetings.forEach(m => {
-      const isClient = sameClient(m.team, clientKey) || (m.has_cliente && tasks.some(t => t.meeting_id === m.id && sameClient(t.cliente, clientKey)))
-      if (!isClient) return
-
-      const meetingDate = parseMeetingDate(m.date_label)
-
-      tasks.filter(t => t.meeting_id === m.id && t.status !== 'bloqueado').forEach(t => {
-        if (m.has_cliente && !sameClient(t.cliente, clientKey) && !sameClient(m.team, clientKey)) return
-        if (t.status === 'concluido') {
-          // Só inclui concluídas de reuniões dos últimos 7 dias
-          if (meetingDate && meetingDate >= sevenDaysAgo) {
-            result.concluidas.push(t)
-          }
-        } else if (t.status === 'andamento') {
-          result.andamento.push(t)
-        } else if (t.status === 'pendente') {
-          result.pendentes.push(t)
-        }
-      })
+    const ids = new Set(clientMeetings(clientKey).map(m => m.id))
+    tasks.filter(t => ids.has(t.meeting_id) && t.status !== 'bloqueado').forEach(t => {
+      if (t.status === 'concluido') {
+        const fim = new Date(t.concluido_em || t.updated_at || 0)
+        if (fim >= sevenDaysAgo) result.concluidas.push(t)
+      } else if (isClientResp(t.resp)) {
+        result.cliente.push(t)
+      } else if (t.status === 'andamento') {
+        result.andamento.push(t)
+      } else if (t.status === 'pendente') {
+        result.pendentes.push(t)
+      }
     })
+    const prio = t => (t.prioridade === 'P1' ? 0 : t.prioridade === 'P2' ? 1 : 2)
+    result.pendentes.sort((a, b) => prio(a) - prio(b))
+    result.proxima = agenda.find(e => sameClient(CLIENT_NAMES[e.cliente_id] || '', clientKey)) || null
     return result
+  }
+
+  const clientsWithTasks = clients.filter(c => {
+    const ct = getClientTasks(c.key)
+    return ct.concluidas.length + ct.andamento.length + ct.pendentes.length + ct.cliente.length > 0
+  })
+
+  const fmtReuniao = (e) => {
+    const d = new Date(e.inicio)
+    const dia = d.toLocaleDateString('pt-BR', { weekday: 'long', day: '2-digit', month: '2-digit' })
+    const hora = d.toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' })
+    const pauta = (e.titulo.split('<>')[1] || '').trim()
+    return `${dia}, às ${hora}${pauta ? ` — ${pauta}` : ''}${e.a_confirmar ? ' _(a confirmar)_' : ''}`
   }
 
   const generateReport = (clientKey) => {
@@ -273,58 +285,46 @@ function ReportView({ clients, meetings, tasks, onToast }) {
 
     const ct = getClientTasks(clientKey)
     const w = getWeekRange()
+    const fmtPrazo = v => { const m = String(v || '').match(/^(\d{4})-(\d{2})-(\d{2})/); return m ? `${m[3]}/${m[2]}/${m[1]}` : v }
+    const prazoTxt = t => (t.prazo_fixed || t.prazo) ? ` _(até ${fmtPrazo(t.prazo_fixed || t.prazo)})_` : ''
 
-    // ── Seção 1: Atividades realizadas ──
-    let secRealizadas = ''
-    if (ct.concluidas.length > 0) {
-      secRealizadas = ct.concluidas.map(t => `• ${t.description};`).join('\n')
-    } else if (ct.andamento.length > 0) {
-      secRealizadas = `• Nenhuma atividade concluída na semana passada. As seguintes atividades estão em andamento:\n`
-        + ct.andamento.map(t => `  - ${t.description} _(${t.resp})_`).join('\n')
-    } else {
-      secRealizadas = '• Nenhuma atividade concluída na semana passada.'
-    }
+    // ── Seção 1: Atividades realizadas (concluídas nos últimos 7 dias) ──
+    const secRealizadas = ct.concluidas.length
+      ? ct.concluidas.map(t => `• ${t.description};`).join('\n')
+      : '• Nenhuma atividade concluída na última semana.'
 
-    // ── Seção 2: Atividades previstas ──
-    const previstas = [...ct.andamento, ...ct.pendentes]
-    let secPrevistas = ''
-    if (previstas.length > 0) {
-      secPrevistas = previstas.map(t => {
-        const prazo = t.prazo_fixed ? ` _(${t.prazo_fixed})_` : ''
-        const status = t.status === 'andamento' ? ' 🔄' : ''
-        return `• ${t.description}${prazo}${status};`
-      }).join('\n')
-    } else {
-      secPrevistas = '• Nenhuma atividade prevista no momento.'
-    }
+    // ── Seção 2: Em andamento (em andamento + pendentes da BMO) ──
+    const abertas = [...ct.andamento, ...ct.pendentes]
+    const secAndamento = abertas.length
+      ? abertas.map(t => `• ${t.description}${prazoTxt(t)}${t.status === 'andamento' ? ' 🔄' : ''};`).join('\n')
+      : '• Nenhuma atividade em aberto no momento.'
 
-    // ── Seção 3: Alinhamentos ──
-    const comPrazo = [...ct.andamento, ...ct.pendentes].filter(t => t.prazo_fixed || t.prazo)
-    let secAlinhamentos = ''
-    if (comPrazo.length > 0) {
-      secAlinhamentos = comPrazo.map(t => {
-        const prazo = t.prazo_fixed || t.prazo || ''
-        return `- ${t.description} _(${prazo})_`
-      }).join('\n')
-    } else {
-      secAlinhamentos = `- Seguimos à disposição para quaisquer dúvidas ou alinhamentos necessários.`
+    // ── Seção 3: Alinhamentos importantes (pendências do cliente + próxima reunião) ──
+    const alinh = []
+    if (ct.cliente.length) {
+      alinh.push('Pendências com vocês:')
+      ct.cliente.forEach(t => alinh.push(`• ${t.description} — ${t.resp}${prazoTxt(t)};`))
     }
+    if (ct.proxima) {
+      if (alinh.length) alinh.push('')
+      alinh.push(`📅 Próxima reunião: ${fmtReuniao(ct.proxima)}`)
+    }
+    const secAlinhamentos = alinh.length ? alinh.join('\n') : '• Seguimos à disposição para quaisquer dúvidas ou alinhamentos necessários.'
 
     const report = `Bom dia, pessoal! Tudo bem?
 Segue o nosso *report semanal* referente à semana de ${w.label}, com o resumo das atividades realizadas e os próximos passos do projeto:
 
-*✅ Atividades realizadas – semana passada*
+*✅ Atividades realizadas – última semana*
 ${secRealizadas}
 
-*🚀 Atividades previstas – esta semana*
-${secPrevistas}
+*🔄 Em andamento – esta semana*
+${secAndamento}
 
-*🗓️ Alinhamentos Importantes*
+*🗓️ Alinhamentos importantes*
 ${secAlinhamentos}
 
 Caso tenham qualquer dúvida, estaremos à disposição!`
 
-    // Simula pequeno delay para UX
     setTimeout(() => {
       setReportText(report)
       setGenerating(false)
@@ -345,7 +345,7 @@ Caso tenham qualquer dúvida, estaremos à disposição!`
         </div>
         {clientsWithTasks.map(({ key, color }) => {
           const ct = getClientTasks(key)
-          const total = ct.concluidas.length + ct.andamento.length + ct.pendentes.length
+          const total = ct.concluidas.length + ct.andamento.length + ct.pendentes.length + ct.cliente.length
           const isSelected = selectedClient === key
           return (
             <div key={key} onClick={() => generateReport(key)} style={{
@@ -363,7 +363,8 @@ Caso tenham qualquer dúvida, estaremos à disposição!`
                 <div style={{ fontSize: 11, color: 'var(--text-muted)', marginTop: 1 }}>
                   {ct.concluidas.length > 0 && <span style={{ color: '#1A6B4A', marginRight: 6 }}>✅ {ct.concluidas.length}</span>}
                   {ct.andamento.length > 0 && <span style={{ color: '#1A4D8F', marginRight: 6 }}>🔄 {ct.andamento.length}</span>}
-                  {ct.pendentes.length > 0 && <span style={{ color: '#6B6860' }}>🔲 {ct.pendentes.length}</span>}
+                  {ct.pendentes.length > 0 && <span style={{ color: '#6B6860', marginRight: 6 }}>🔲 {ct.pendentes.length}</span>}
+                  {ct.cliente.length > 0 && <span style={{ color: '#8A5A00' }} title="Pendências do cliente">⏳ {ct.cliente.length}</span>}
                 </div>
               </div>
               <div style={{ flexShrink: 0 }}>
