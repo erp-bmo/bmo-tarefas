@@ -16,7 +16,12 @@ const SITUACAO = {
   em_andamento: { label: 'Em andamento', bg: '#EAF1FA', color: '#1A4D8F' },
   nao_iniciada: { label: 'Não iniciada', bg: 'var(--bg)', color: 'var(--text-light)' },
 }
-const SEGMENTOS = ['Em Implementação', 'Implementado', 'Churn']
+const SEGMENTOS = ['Em Implementação', 'Implementado', 'Em Desligamento', 'Churn']
+// Vínculo com o Sistema Interno (fonte oficial da carteira). Sem API: a atualização é feita pela
+// skill bmo-sync-sistema-interno, que lê o Squad Gerencial e grava em bmo_clientes + bmo_sync_log.
+const SI_BASE = 'https://interno.bmogestao.com.br'
+const SI_SQUAD = `${SI_BASE}/?view=squad`
+const siClienteUrl = id => `${SI_BASE}/client/${encodeURIComponent(id)}`
 const COR_ETAPA = {1:'#185FA5',2:'#1A6EC0',3:'#0F6E56',4:'#0C6478',5:'#0C6478',6:'#0C6478',7:'#0D2C54',8:'#4B1A7C',9:'#BA7517',10:'#3B6D11',11:'#185FA5',12:'#3B6D11',13:'#A32D2D',14:'#5A5A56'}
 const COR_PRIO = { P1: '#A32D2D', P2: '#BA7517', P3: '#27500A' }
 const FEITO = ['concluida', 'nao_se_aplica']
@@ -111,6 +116,7 @@ export default function SopView({ clients, catalogo, meetings, tasks, onClientsC
   const [open, setOpen] = useState({})
   const [openTask, setOpenTask] = useState(null)
   const [launching, setLaunching] = useState(null)
+  const [ultimaSync, setUltimaSync] = useState(null)
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -125,6 +131,11 @@ export default function SopView({ clients, catalogo, meetings, tasks, onClientsC
   }, [])
 
   useEffect(() => { load() }, [load])
+  useEffect(() => {
+    supabase.from('bmo_sync_log').select('created_at,payload_preview,status').eq('sync_type', 'carteira_sistema_interno')
+      .order('created_at', { ascending: false }).limit(1)
+      .then(({ data }) => setUltimaSync(data?.[0] || null))
+  }, [clients])
 
   useEffect(() => {
     const channel = supabase.channel('bmo_sop_changes')
@@ -215,7 +226,7 @@ export default function SopView({ clients, catalogo, meetings, tasks, onClientsC
   // ── Visão da carteira ──
   const cliente = clients.find(c => c.id === clienteId)
   if (!cliente) {
-    const ordem = s => ({ 'Em Implementação': 0, 'Implementado': 1 }[s] ?? 2)
+    const ordem = s => ({ 'Em Implementação': 0, 'Implementado': 1, 'Em Desligamento': 2 }[s] ?? 3)
     const lista = [...clients].sort((a, b) => ordem(a.segmento) - ordem(b.segmento) || a.nome.localeCompare(b.nome))
     return (
       <div>
@@ -224,6 +235,16 @@ export default function SopView({ clients, catalogo, meetings, tasks, onClientsC
           <p style={{ fontSize: 13, color: 'var(--text-muted)' }}>
             {catalogo.length} tarefas do SOP · versão {versao} · {clients.length} clientes ativos. Clique num cliente para ver Gantt, andamento, checklists e POPs.
           </p>
+        </div>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap', marginBottom: 12, background: '#fff', border: '1px solid var(--border)', borderRadius: 8, padding: '10px 14px', fontSize: 12 }}>
+          <span style={{ fontWeight: 600 }}>Base de Clientes ↔ Sistema Interno</span>
+          <span style={{ color: 'var(--text-muted)', flex: 1, minWidth: 220 }}>
+            {ultimaSync
+              ? <>Última atualização: <strong>{new Date(ultimaSync.created_at).toLocaleString('pt-BR', { dateStyle: 'short', timeStyle: 'short' })}</strong> · {ultimaSync.payload_preview}</>
+              : 'Sem atualização registrada.'}
+            {' '}Para atualizar, peça ao Claude: <em>"atualizar a carteira pelo Sistema Interno"</em>.
+          </span>
+          <a href={SI_SQUAD} target="_blank" rel="noreferrer" style={{ ...btn, textDecoration: 'none' }}>Abrir Squad Gerencial ↗</a>
         </div>
         <div style={{ borderRadius: 8, border: '1px solid var(--border)', overflow: 'auto', background: '#fff' }}>
           <table style={{ width: '100%', borderCollapse: 'collapse' }}>
@@ -317,6 +338,12 @@ export default function SopView({ clients, catalogo, meetings, tasks, onClientsC
         </label>
         <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>Gerente de Contas
           <input defaultValue={cliente.gerente_contas || ''} onBlur={e => e.target.value !== (cliente.gerente_contas || '') && updateCliente(c, { gerente_contas: e.target.value || null })} placeholder="—" style={{ ...field, width: 140 }} />
+        </label>
+        <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>ID Sistema Interno
+          <span style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            <input key={cliente.id_sistema_interno || ''} defaultValue={cliente.id_sistema_interno || ''} onBlur={e => e.target.value.trim() !== (cliente.id_sistema_interno || '') && updateCliente(c, { id_sistema_interno: e.target.value.trim() || null })} placeholder="ex.: 220" style={{ ...field, width: 70 }} />
+            {cliente.id_sistema_interno && <a href={siClienteUrl(cliente.id_sistema_interno)} target="_blank" rel="noreferrer" title="Abrir a ficha do cliente no Sistema Interno" style={{ marginTop: 4, fontSize: 12, color: 'var(--accent)', whiteSpace: 'nowrap' }}>Abrir ↗</a>}
+          </span>
         </label>
         <label style={{ fontSize: 11, color: 'var(--text-muted)' }}>Kick-off (Dia 0)
           <input type="date" value={start || ''} onChange={e => updateCliente(c, { inicio_kickoff: e.target.value || null })} style={field} />
